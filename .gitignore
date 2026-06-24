@@ -1,0 +1,5 @@
+node_modules/
+*.log
+report.html
+api-inspector-cli
+.DS_Store

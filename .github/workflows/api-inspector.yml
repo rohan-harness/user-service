@@ -1,0 +1,68 @@
+name: API Inspector Report
+
+# Runs the (not-yet-public) API Inspector CLI against this repo's OpenAPI spec
+# and publishes the resulting HTML report as a build artifact.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "openapi.yaml"
+      - ".github/workflows/api-inspector.yml"
+  pull_request:
+    paths:
+      - "openapi.yaml"
+      - ".github/workflows/api-inspector.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    env:
+      # The CLI reads its license from this environment variable.
+      TRACEABLE_API_INSPECTOR_LICENSE: ${{ secrets.TRACEABLE_API_INSPECTOR_LICENSE }}
+      # Release tag that holds the private binary asset.
+      BINARY_RELEASE_TAG: api-inspector-cli
+      BINARY_ASSET_NAME: api-inspector-cli
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Verify license secret is present
+        run: |
+          if [ -z "${TRACEABLE_API_INSPECTOR_LICENSE}" ]; then
+            echo "::error::TRACEABLE_API_INSPECTOR_LICENSE secret is not set."
+            echo "Add it under Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+          echo "License secret detected (length: ${#TRACEABLE_API_INSPECTOR_LICENSE})."
+
+      - name: Download API Inspector CLI (private release asset)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download "${BINARY_RELEASE_TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "${BINARY_ASSET_NAME}" \
+            --output ./api-inspector-cli
+          chmod +x ./api-inspector-cli
+          ./api-inspector-cli --version || true
+
+      - name: Generate report
+        run: |
+          set -euo pipefail
+          ./api-inspector-cli openapi.yaml \
+            --export "html:report.html" \
+            --fail-on=high
+
+      - name: Upload HTML report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-inspector-report
+          path: report.html
+          if-no-files-found: warn
