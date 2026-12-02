@@ -2,7 +2,7 @@ import express from "express";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
-import { query, hasDb } from "./db.js";
+import { query, hasDb, pool } from "./db.js";
 
 const app = express();
 app.use(express.json());
@@ -67,7 +67,12 @@ function rowToPost(r) {
 // --- meta -------------------------------------------------------------------
 
 app.get("/health", (_req, res) => {
-  res.json({ status: "ok", uptime: process.uptime(), database: hasDb() ? "configured" : "unconfigured" });
+  res.json({
+    status: "ok",
+    uptime: process.uptime(),
+    database: hasDb() ? "configured" : "unconfigured",
+    connections: { total: pool?.totalCount ?? 0, idle: pool?.idleCount ?? 0 }
+  });
 });
 
 // Serve the OpenAPI document so the spec and the running service stay together.
