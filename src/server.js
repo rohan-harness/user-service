@@ -2,6 +2,7 @@ import express from "express";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { db, nextUserId, nextPostId } from "./data.js";
 
 const app = express();
@@ -20,9 +21,82 @@ function badRequest(res, message, details) {
   return res.status(400).json({ error: "bad_request", message, details });
 }
 
+function unauthorized(res, message = "Authentication required") {
+  return res.status(401).json({ error: "unauthorized", message });
+}
+
+function forbidden(res, message = "Forbidden") {
+  return res.status(403).json({ error: "forbidden", message });
+}
+
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 const ROLES = ["admin", "member", "guest"];
 const STATUSES = ["active", "suspended"];
+
+// --- authentication ---------------------------------------------------------
+//
+// Minimal HMAC-signed bearer token: `${base64url(payload)}.${base64url(sig)}`
+// where payload is JSON {sub, role} and sig = HMAC-SHA256(AUTH_SECRET, payload).
+// Not a full JWT library, but it gives the service the authentication boundary
+// the OpenAPI spec already declares (security: bearerAuth, components JWT).
+
+const AUTH_SECRET = process.env.AUTH_SECRET || "dev-only-insecure-secret-change-me";
+
+function b64url(buf) {
+  return Buffer.from(buf).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function b64urlDecode(str) {
+  const pad = str.length % 4 === 0 ? "" : "=".repeat(4 - (str.length % 4));
+  return Buffer.from(str.replace(/-/g, "+").replace(/_/g, "/") + pad, "base64");
+}
+
+export function mintToken({ sub, role }) {
+  const payload = b64url(JSON.stringify({ sub, role }));
+  const sig = b64url(createHmac("sha256", AUTH_SECRET).update(payload).digest());
+  return `${payload}.${sig}`;
+}
+
+function verifyToken(token) {
+  if (typeof token !== "string" || token.indexOf(".") === -1) return null;
+  const [payload, sig] = token.split(".");
+  if (!payload || !sig) return null;
+  const expected = createHmac("sha256", AUTH_SECRET).update(payload).digest();
+  let got;
+  try { got = b64urlDecode(sig); } catch { return null; }
+  if (got.length !== expected.length) return null;
+  if (!timingSafeEqual(got, expected)) return null;
+  try {
+    const claims = JSON.parse(b64urlDecode(payload).toString("utf8"));
+    if (!claims || typeof claims.sub !== "string" || typeof claims.role !== "string") return null;
+    return { id: claims.sub, role: claims.role };
+  } catch {
+    return null;
+  }
+}
+
+const AUTH_EXEMPT = new Set(["/health", "/openapi.yaml"]);
+
+app.use((req, res, next) => {
+  if (AUTH_EXEMPT.has(req.path)) return next();
+  const header = req.headers.authorization || "";
+  const m = /^Bearer\s+(.+)$/i.exec(header);
+  if (!m) return unauthorized(res);
+  const principal = verifyToken(m[1].trim());
+  if (!principal) return unauthorized(res, "Invalid or expired token");
+  req.user = principal;
+  next();
+});
+
+function requireAdmin(req, res, next) {
+  if (!req.user || req.user.role !== "admin") return forbidden(res, "Admin role required");
+  next();
+}
+
+function requireSelfOrAdmin(req, res, next) {
+  if (!req.user) return unauthorized(res);
+  if (req.user.role === "admin" || req.user.id === req.params.id) return next();
+  return forbidden(res, "Caller may only access their own account");
+}
 
 // --- meta -------------------------------------------------------------------
 
@@ -62,8 +136,8 @@ app.get("/users", (req, res) => {
   res.json({ total: result.length, limit, offset, items: page });
 });
 
-// POST /users — create
-app.post("/users", (req, res) => {
+// POST /users — create (admin only)
+app.post("/users", requireAdmin, (req, res) => {
   const { username, email, fullName, role = "member", status = "active" } = req.body ?? {};
 
   if (!username || !email || !fullName) {
@@ -89,14 +163,14 @@ app.post("/users", (req, res) => {
 });
 
 // GET /users/:id
-app.get("/users/:id", (req, res) => {
+app.get("/users/:id", requireSelfOrAdmin, (req, res) => {
   const user = db.users.find((u) => u.id === req.params.id);
   if (!user) return notFound(res, "User");
   res.json(user);
 });
 
 // PUT /users/:id — full replace
-app.put("/users/:id", (req, res) => {
+app.put("/users/:id", requireSelfOrAdmin, (req, res) => {
   const idx = db.users.findIndex((u) => u.id === req.params.id);
   if (idx === -1) return notFound(res, "User");
 
@@ -108,6 +182,12 @@ app.put("/users/:id", (req, res) => {
   if (!ROLES.includes(role)) return badRequest(res, `role must be one of ${ROLES.join(", ")}`);
 
   const existing = db.users[idx];
+  // Non-admin callers may not change role or account status, even on themselves.
+  if (req.user.role !== "admin") {
+    if (role !== existing.role) return forbidden(res, "Only an admin may change role");
+    const nextStatus = STATUSES.includes(status) ? status : existing.status;
+    if (nextStatus !== existing.status) return forbidden(res, "Only an admin may change status");
+  }
   const updated = {
     ...existing,
     username,
@@ -121,7 +201,7 @@ app.put("/users/:id", (req, res) => {
 });
 
 // PATCH /users/:id — partial update
-app.patch("/users/:id", (req, res) => {
+app.patch("/users/:id", requireSelfOrAdmin, (req, res) => {
   const user = db.users.find((u) => u.id === req.params.id);
   if (!user) return notFound(res, "User");
 
@@ -135,6 +215,15 @@ app.patch("/users/:id", (req, res) => {
   if (patch.status !== undefined && !STATUSES.includes(patch.status)) {
     return badRequest(res, `status must be one of ${STATUSES.join(", ")}`);
   }
+  // Non-admin callers may not change role or account status.
+  if (req.user.role !== "admin") {
+    if (patch.role !== undefined && patch.role !== user.role) {
+      return forbidden(res, "Only an admin may change role");
+    }
+    if (patch.status !== undefined && patch.status !== user.status) {
+      return forbidden(res, "Only an admin may change status");
+    }
+  }
 
   for (const key of ["username", "email", "fullName", "role", "status"]) {
     if (patch[key] !== undefined) user[key] = patch[key];
@@ -142,8 +231,8 @@ app.patch("/users/:id", (req, res) => {
   res.json(user);
 });
 
-// DELETE /users/:id
-app.delete("/users/:id", (req, res) => {
+// DELETE /users/:id (admin only)
+app.delete("/users/:id", requireAdmin, (req, res) => {
   const idx = db.users.findIndex((u) => u.id === req.params.id);
   if (idx === -1) return notFound(res, "User");
   db.users.splice(idx, 1);
