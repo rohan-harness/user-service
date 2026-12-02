@@ -71,6 +71,11 @@ paths:
           description: Free-text search across username, full name and email
           schema:
             type: string
+        - name: sort
+          in: query
+          description: Column to sort the result set by (e.g. `username`, `created_at`)
+          schema:
+            type: string
       responses:
         "200":
           description: A page of users

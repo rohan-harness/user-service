@@ -1,8 +1,11 @@
 # user-service
 
 A small **mock** User Service used to demo OpenAPI-driven tooling. It exposes a
-rich REST API (users + posts) backed by an in-memory store, and ships a complete
-`openapi.yaml` describing that API.
+rich REST API (users + posts) backed by an **external PostgreSQL database**, and
+ships a complete `openapi.yaml` describing that API.
+
+> The database is **not** provisioned alongside the app. You point the service
+> at an existing Postgres instance via the `DATABASE_URL` environment variable.
 
 The repo also wires up a GitHub Action that runs the **API Inspector CLI**
 against the spec and publishes an HTML report.
@@ -12,7 +15,7 @@ against the spec and publishes an HTML report.
 | Method | Path | Description |
 | ------ | ---- | ----------- |
 | GET | `/health` | Liveness probe |
-| GET | `/users` | List users (filter: `role`, `status`, `q`; paginate: `limit`, `offset`) |
+| GET | `/users` | List users (filter: `role`, `status`, `q`; sort: `sort`; paginate: `limit`, `offset`) |
 | POST | `/users` | Create a user |
 | GET | `/users/{userId}` | Get a user |
 | PUT | `/users/{userId}` | Replace a user |
@@ -25,10 +28,26 @@ against the spec and publishes an HTML report.
 | PUT | `/posts/{postId}` | Replace a post |
 | DELETE | `/posts/{postId}` | Delete a post |
 
+## Database
+
+The service requires an external Postgres database. Reference DDL and seed data
+live in `schema.sql` and `seed.sql` — the app does **not** apply them for you.
+
+```bash
+export DATABASE_URL="postgres://user:pass@your-db-host:5432/user_service"
+psql "$DATABASE_URL" -f schema.sql
+psql "$DATABASE_URL" -f seed.sql
+```
+
+If `DATABASE_URL` is unset the service still **boots**, but every DB-backed
+route responds with `503 database_unavailable`. `GET /health` reports
+`"database": "configured" | "unconfigured"` so you can tell the difference.
+
 ## Run locally
 
 ```bash
 npm install
+export DATABASE_URL="postgres://user:pass@your-db-host:5432/user_service"
 npm start
 # in another shell:
 curl localhost:3000/health
