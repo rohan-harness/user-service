@@ -2,10 +2,25 @@ import express from "express";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { readFileSync } from "node:fs";
-import { query, hasDb, pool } from "./db.js";
+import { query, hasDb, poolStats } from "./db.js";
+import { checkEntitlements, hasEntitlementsService } from "./entitlements.js";
 
 const app = express();
 app.use(express.json());
+
+// Entitlements gate: every API request requires a live 200 + { status: "ok" }
+// from the external entitlements service. Meta endpoints (/health,
+// /openapi.yaml) are exempt so the service is observably up even when the
+// dependency is unavailable; every other route fails fast with 503.
+app.use(async (req, res, next) => {
+  if (req.path === "/health" || req.path === "/openapi.yaml") return next();
+  try {
+    await checkEntitlements();
+    next();
+  } catch (err) {
+    return entitlementsError(res, err);
+  }
+});
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3000;
@@ -33,6 +48,15 @@ function dbError(res, err) {
   return res
     .status(500)
     .json({ error: "internal_error", message: "database query failed" });
+}
+
+// Turn entitlements-gate failures into a 503. Whether the upstream is unset,
+// unreachable, non-200, or returns the wrong body, the request cannot proceed.
+function entitlementsError(res, err) {
+  console.error("[entitlements] gate failed:", err.message);
+  return res
+    .status(503)
+    .json({ error: "entitlements_unavailable", message: err.message });
 }
 
 const EMAIL_RE = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -71,7 +95,8 @@ app.get("/health", (_req, res) => {
     status: "ok",
     uptime: process.uptime(),
     database: hasDb() ? "configured" : "unconfigured",
-    connections: { total: pool?.totalCount ?? 0, idle: pool?.idleCount ?? 0 }
+    entitlements: hasEntitlementsService() ? "configured" : "unconfigured",
+    connections: poolStats()
   });
 });
 
@@ -378,6 +403,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     if (!hasDb()) {
       console.warn(
         "[warn] DATABASE_URL is not set — DB-backed routes will return 503 until it is configured."
+      );
+    }
+    if (!hasEntitlementsService()) {
+      console.warn(
+        "[warn] ENTITLEMENTS_URL is not set — all API routes will return 503 until the external entitlements service is configured."
       );
     }
   });

@@ -43,11 +43,31 @@ If `DATABASE_URL` is unset the service still **boots**, but every DB-backed
 route responds with `503 database_unavailable`. `GET /health` reports
 `"database": "configured" | "unconfigured"` so you can tell the difference.
 
+## Entitlements service
+
+The service also depends on an **external entitlements service**, supplied via
+`ENTITLEMENTS_URL`. Every API request is gated on a live call to it: the
+upstream must respond `200` with a JSON body of the exact shape
+`{ "status": "ok" }`. Anything else — URL unset, host unreachable, non-200
+status, non-JSON body, or a body without `status: "ok"` — fails the request
+immediately with `503 entitlements_unavailable`.
+
+The meta endpoints `GET /health` and `GET /openapi.yaml` are exempt, so the
+service is observably up even when the dependency is unavailable. `GET /health`
+reports `"entitlements": "configured" | "unconfigured"`.
+
+```bash
+export ENTITLEMENTS_URL="https://entitlements.your-host/check"
+# Optional: override the gate timeout (default 3000ms)
+export ENTITLEMENTS_TIMEOUT_MS=3000
+```
+
 ## Run locally
 
 ```bash
 npm install
 export DATABASE_URL="postgres://user:pass@your-db-host:5432/user_service"
+export ENTITLEMENTS_URL="https://entitlements.your-host/check"
 npm start
 # in another shell:
 curl localhost:3000/health

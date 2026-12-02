@@ -33,6 +33,10 @@ export function hasDb() {
   return pool !== null;
 }
 
+export function poolStats() {
+  return { total: pool?.totalCount ?? 0, idle: pool?.idleCount ?? 0 };
+}
+
 class DatabaseUnavailableError extends Error {
   constructor() {
     super(
